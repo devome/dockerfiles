@@ -1,19 +1,104 @@
+
 #!/bin/bash
 
 tag_name="TrackerError"
 
-## 找到tracker出错的种子
 . /usr/local/bin/share
-cmd_curl_post -d "hashes=all&tags=${tag_name}" ${api_url_base}/torrents/removeTags
-add_hashes=($(cmd_curl "${api_url_base}/sync/maindata" | jq -r '.torrents | to_entries[] | select(.value.has_tracker_error == true) | .key'))
 
-## 调整标签
-if [[ -n ${add_hashes[@]} ]]; then
-    echo "hashes=$(echo "${add_hashes[@]}" | tr ' ' '|')&tags=${tag_name}" | cmd_curl_post -d @- ${api_url_base}/torrents/addTags
+## 获取种子信息
+if ! maindata=$(cmd_curl "${api_url_base}/sync/maindata"); then
+    echo "获取 qBittorrent 种子信息失败，取消本次标签更新"
+    exit 1
+fi
+
+## 验证 JSON
+if ! jq -e '(.torrents | type) == "object"' >/dev/null <<< "$maindata"; then
+    echo "qBittorrent API 返回的数据异常，取消本次标签更新"
+    exit 1
+fi
+
+## 初步筛选存在 Tracker 异常的种子
+mapfile -t candidate_hashes < <(
+    jq -r '
+        .torrents
+        | to_entries[]
+        | select(
+            (.value.has_tracker_error // false) or
+            (.value.has_other_announce_error // false)
+        )
+        | .key
+    ' <<< "$maindata"
+)
+
+## 最终需要打标的种子
+add_hashes=()
+
+for hash in "${candidate_hashes[@]}"; do
+
+    ## 获取该种子的详细 Tracker 状态
+    if ! trackers=$(cmd_curl "${api_url_base}/torrents/trackers?hash=${hash}"); then
+        echo "获取种子 ${hash} 的 Tracker 信息失败，取消本次标签更新"
+        exit 1
+    fi
+
+    ## 验证返回数据
+    if ! jq -e 'type == "array"' >/dev/null <<< "$trackers"; then
+        echo "种子 ${hash} 的 Tracker 数据异常，取消本次标签更新"
+        exit 1
+    fi
+
+    ## 判断是否所有有效 Tracker 都不可用
+    if jq -e '
+        [
+            .[]
+            | select((.tier // -1) >= 0)
+        ] as $real_trackers
+
+        | ($real_trackers | length) > 0
+
+        and (
+            [
+                $real_trackers[]
+                | select(.status == 2)
+            ] | length == 0
+        )
+
+        and (
+            [
+                $real_trackers[]
+                | select(
+                    .status == 4 or
+                    .status == 5 or
+                    .status == 6
+                )
+            ] | length > 0
+        )
+    ' >/dev/null <<< "$trackers"; then
+
+        add_hashes+=("$hash")
+
+    fi
+
+done
+
+## 清理旧标签（所有查询成功后才执行）
+cmd_curl_post -d "hashes=all&tags=${tag_name}" \
+    "${api_url_base}/torrents/removeTags" || exit 1
+
+## 添加标签
+if (( ${#add_hashes[@]} > 0 )); then
+
+    hashes=$(IFS='|'; printf '%s' "${add_hashes[*]}")
+
+    printf 'hashes=%s&tags=%s' "$hashes" "$tag_name" |
+        cmd_curl_post -d @- "${api_url_base}/torrents/addTags" || exit 1
 
     ## 发送通知
     TRACKER_ERROR_COUNT_MIN=${TRACKER_ERROR_COUNT_MIN:-3}
-    if [[ ${#add_hashes[@]} -ge $TRACKER_ERROR_COUNT_MIN ]]; then
-        notify "tracker出错数量超过阈值" "主机：${HOSTNAME}\n时间：$(date +'%Y-%m-%d %H:%M:%S')\n注意：当前有${#add_hashes[@]}个种子tracker出错，建议检查一下\n说明：您收到本通知是因为您设置了通知阈值TRACKER_ERROR_COUNT_MIN=${TRACKER_ERROR_COUNT_MIN}(默认值:3)"
+
+    if (( ${#add_hashes[@]} >= TRACKER_ERROR_COUNT_MIN )); then
+        notify "tracker出错数量超过阈值" \
+            "主机：${HOSTNAME}\n时间：$(date +'%Y-%m-%d %H:%M:%S')\n注意：当前有${#add_hashes[@]}个种子所有Tracker均无法正常连接，建议检查一下\n说明：您收到本通知是因为您设置了通知阈值TRACKER_ERROR_COUNT_MIN=${TRACKER_ERROR_COUNT_MIN}(默认值:3)"
     fi
+
 fi
